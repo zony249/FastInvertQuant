@@ -23,8 +23,11 @@ from utils.data_utils import CustomJsonDataset
 from utils.hadamard_utils import random_hadamard_matrix
 from utils.process_args import process_args_ptq
 from utils.utils import get_local_rank, get_logger, pt_fsdp_state_dict
+import wandb 
+
 
 log: Logger = get_logger("spinquant")
+wandb.init(project="fast-invertible-affine-quant")
 
 
 class RotateModule(nn.Module):
@@ -41,7 +44,17 @@ class RotateModule(nn.Module):
 
 def train() -> None:
     dist.init_process_group(backend="nccl", timeout=datetime.timedelta(hours=8))
+
+
+    if torch.distributed.get_rank() == 0: 
+        wandb.login()
+
+
     model_args, training_args, ptq_args = process_args_ptq()
+
+    training_args.report_to = ["wandb"]
+    training_args.logging_steps=5
+
     local_rank = get_local_rank()
 
     log.info("the rank is {}".format(local_rank))
@@ -119,7 +132,7 @@ def train() -> None:
         train_dataset=train_data,
         eval_dataset=None,
         data_collator=default_data_collator,
-        optimizers=(optimizer, None),
+        optimizers=(optimizer, None)
     )
     torch.distributed.barrier()
 
