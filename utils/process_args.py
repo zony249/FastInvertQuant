@@ -241,6 +241,9 @@ def parser_gen():
     parser.add_argument(
         "--layer_idx", type=int, default=10, help="Which decoder layer to capture"
     )
+    parser.add_argument(
+        "--gradient_accumulation_steps", type=int, default=1, help="Number of gradient iterations to accumulate before taking an optimization step."
+    )
 
     args, unknown = parser.parse_known_args()
 
