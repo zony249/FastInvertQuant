@@ -1,0 +1,6 @@
+*__pycache__
+env 
+logs
+meta-llama 
+wandb 
+runs
