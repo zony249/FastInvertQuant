@@ -25,6 +25,14 @@ def train() -> None:
     model_args, training_args, ptq_args = process_args_ptq()
     local_rank = utils.get_local_rank()
 
+
+    if torch.distributed.get_rank() == 0: 
+        import debugpy
+        # debugpy.listen(("0.0.0.0", 5679))
+        # print("Waiting for debugger...")
+        # debugpy.wait_for_client() # Script pauses here until attached
+        # print("Attached!")
+
     log.info("the rank is {}".format(local_rank))
     torch.distributed.barrier()
 

@@ -13,6 +13,7 @@ import datasets
 import torch
 import torch.distributed as dist
 from torch import nn
+from torch.optim import SGD, AdamW
 from transformers import LlamaTokenizerFast, Trainer, default_data_collator
 import transformers
 from train_utils.fsdp_trainer import FSDPTrainer
@@ -23,11 +24,11 @@ from utils.data_utils import CustomJsonDataset
 from utils.hadamard_utils import random_hadamard_matrix
 from utils.process_args import process_args_ptq
 from utils.utils import get_local_rank, get_logger, pt_fsdp_state_dict
+from monarch_matrix.monarch_matrix import MonarchMatrix
 import wandb 
 
 
 log: Logger = get_logger("spinquant")
-wandb.init(project="fast-invertible-affine-quant")
 
 
 class RotateModule(nn.Module):
@@ -41,6 +42,17 @@ class RotateModule(nn.Module):
         else:
             return self.weight @ x
 
+class AffineModule(nn.Module): 
+    def __init__(self, dim): 
+        super(AffineModule, self).__init__() 
+        self.weight = MonarchMatrix(dim).to(torch.float32).to("cuda")
+    def forward(self, x, transpose=False): 
+        if transpose: 
+            return x @ self.weight 
+        return self.weight @ x 
+
+
+
 
 def train() -> None:
     dist.init_process_group(backend="nccl", timeout=datetime.timedelta(hours=8))
@@ -48,7 +60,12 @@ def train() -> None:
 
     if torch.distributed.get_rank() == 0: 
         wandb.login()
-
+        wandb.init(project="fast-invertible-affine-quant")
+        # import debugpy
+        # debugpy.listen(("0.0.0.0", 5679))
+        # print("Waiting for debugger...")
+        # debugpy.wait_for_client() # Script pauses here until attached
+        # print("Attached!")
 
     model_args, training_args, ptq_args = process_args_ptq()
 
@@ -82,14 +99,26 @@ def train() -> None:
     model = prepare_model(ptq_args, model)
     for param in model.parameters():
         param.requires_grad = False
-    R1 = random_hadamard_matrix(model.config.hidden_size, "cuda")
-    model.R1 = RotateModule(R1)
+
+
+    if ptq_args.affine: 
+        model.config.affine = True
+        R1 = AffineModule(dim=model.config.hidden_size)
+        model.R1 = R1
+    else: 
+        R1 = random_hadamard_matrix(model.config.hidden_size, "cuda")
+        model.R1 = RotateModule(R1)
+
     for i in range(model.config.num_hidden_layers):
         # Each head dim = 128 for Llama model
-        R2 = random_hadamard_matrix(
-            model.config.hidden_size // model.config.num_attention_heads, "cuda"
-        )
-        model.model.layers[i].self_attn.R2 = RotateModule(R2)
+        if ptq_args.affine:
+            R2 = AffineModule(dim=model.config.hidden_size // model.config.num_attention_heads)
+            model.model.layers[i].self_attn.R2 = R2
+        else: 
+            R2 = random_hadamard_matrix(
+                model.config.hidden_size // model.config.num_attention_heads, "cuda"
+            )
+            model.model.layers[i].self_attn.R2 = RotateModule(R2)
     if local_rank == 0:
         log.info("Model init completed for training {}".format(model))
         log.info("Start to load tokenizer...")
@@ -114,12 +143,19 @@ def train() -> None:
         block_size=min(training_args.model_max_length, 2048),
     )
 
-    trainable_parameters = [model.R1.weight] + [
-        model.model.layers[i].self_attn.R2.weight
-        for i in range(model.config.num_hidden_layers)
-    ]
     model.seqlen = training_args.model_max_length
-    optimizer = SGDG(trainable_parameters, lr=training_args.learning_rate, stiefel=True)
+
+    if ptq_args.affine:
+        trainable_parameters = list(R1.parameters()) 
+        for i in range(model.config.num_hidden_layers):
+            trainable_parameters += list(model.model.layers[i].self_attn.R2.parameters())
+        optimizer = AdamW(trainable_parameters, lr=training_args.learning_rate * 1e-3)
+    else: 
+        trainable_parameters = [model.R1.weight] + [
+            model.model.layers[i].self_attn.R2.weight
+            for i in range(model.config.num_hidden_layers)
+        ]
+        optimizer = SGDG(trainable_parameters, lr=training_args.learning_rate, stiefel=True)
     MyTrainer = Trainer
     # Use FSDP for 70B rotation training
     if training_args.fsdp != "" and training_args.fsdp != []:
