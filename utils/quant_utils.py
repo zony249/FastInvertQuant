@@ -222,6 +222,7 @@ class ActQuantWrapper(torch.nn.Module):
         self.online_partial_had = False
         self.had_dim = 0
         self.fp32_had = False
+        self.name = None
 
     def extra_repr(self) -> str:
         str_ = f"Input Quantizer Bits: {self.quantizer.bits}"
@@ -242,7 +243,7 @@ class ActQuantWrapper(torch.nn.Module):
 
         return str_
 
-    def forward(self, x, R1=None, R2=None, transpose=False):
+    def forward(self, x, R1=None, R2=None, transpose=False, affine=False):
         x_dtype = x.dtype
 
         # Rotate, if needed
@@ -285,7 +286,7 @@ class ActQuantWrapper(torch.nn.Module):
             x = self.quantizer(x).to(x_dtype)
             self.quantizer.free()
         if R1 is not None:
-            x = self.module(x, R1, R2, transpose).to(x_dtype)
+            x = self.module(x, R1, R2, transpose, affine).to(x_dtype)
         else:
             x = self.module(x).to(x_dtype)
 
