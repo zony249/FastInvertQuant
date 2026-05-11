@@ -21,6 +21,7 @@ from utils.hadamard_utils import (
     random_hadamard_matrix,
 )
 from utils.utils import HadamardTransform
+from monarch_matrix.monarch_matrix import MonarchMatrix
 
 
 def random_orthogonal_matrix(size, device):
@@ -119,6 +120,105 @@ def rotate_ov_proj(layer, head_num, head_dim, R2=None):
     apply_exact_had_to_linear(o_proj, had_dim=head_dim, output=False, R2=R2)
 
 
+
+
+
+
+
+
+
+
+def rotate_embeddings_affine(model, R1: torch.Tensor) -> None:
+    # Rotate the embeddings.
+    for W in [model.model.embed_tokens]:
+        dtype = W.weight.data.dtype
+        W_ = W.weight.data.to(device="cuda", dtype=torch.float64)
+        W.weight.data = torch.matmul(W_, R1.inv().T).to(device="cpu", dtype=dtype)
+
+
+def rotate_attention_inputs_affine(layer, R1) -> None:
+    # Rotate the WQ, WK and WV matrices of the self-attention layer.
+    for W in [layer.self_attn.q_proj, layer.self_attn.k_proj, layer.self_attn.v_proj]:
+        dtype = W.weight.dtype
+        W_ = W.weight.to(device="cuda", dtype=torch.float64)
+        W.weight.data = torch.matmul(W_, R1).to(device="cpu", dtype=dtype)
+
+
+def rotate_attention_output_affine(layer, R1) -> None:
+    # Rotate output matrix of the self-attention layer.
+    W = layer.self_attn.o_proj
+
+    dtype = W.weight.data.dtype
+    W_ = W.weight.data.to(device="cuda", dtype=torch.float64)
+    W.weight.data = torch.matmul(R1.inv(), W_).to(device="cpu", dtype=dtype)
+    if W.bias is not None:
+        b = W.bias.data.to(device="cuda", dtype=torch.float64)
+        W.bias.data = torch.matmul(R1.inv(), b).to(device="cpu", dtype=dtype)
+
+
+def rotate_mlp_input_affine(layer, R1):
+    # Rotate the MLP input weights.
+    mlp_inputs = [layer.mlp.up_proj, layer.mlp.gate_proj]
+    for W in mlp_inputs:
+        dtype = W.weight.dtype
+        W_ = W.weight.data.to(device="cuda", dtype=torch.float64)
+        W.weight.data = torch.matmul(W_, R1).to(device="cpu", dtype=dtype)
+
+
+def rotate_mlp_output_affine(layer, R1):
+    # Rotate the MLP output weights and bias.
+    W = layer.mlp.down_proj
+    dtype = W.weight.data.dtype
+    W_ = W.weight.data.to(device="cuda", dtype=torch.float64)
+    W.weight.data = torch.matmul(R1.inv(), W_).to(device="cpu", dtype=dtype)
+    apply_exact_had_to_linear(
+        W, had_dim=-1, output=False
+    )  # apply exact (inverse) hadamard on the weights of mlp output
+    if W.bias is not None:
+        b = W.bias.data.to(device="cuda", dtype=torch.float64)
+        W.bias.data = torch.matmul(R1.inv(), b).to(device="cpu", dtype=dtype)
+
+
+def rotate_head_affine(model, R1: torch.Tensor) -> None:
+    # Rotate the head.
+    W = model.lm_head
+    dtype = W.weight.data.dtype
+    W_ = W.weight.data.to(device="cuda", dtype=torch.float64)
+    W.weight.data = torch.matmul(W_, R1).to(device="cpu", dtype=dtype)
+
+
+def rotate_ov_proj_affine(layer, head_num, head_dim, R2=None):
+    v_proj = layer.self_attn.v_proj
+    o_proj = layer.self_attn.o_proj
+
+    # apply_exact_had_to_linear(v_proj, had_dim=head_dim, output=True, R2=R2)
+    # apply_exact_had_to_linear(o_proj, had_dim=head_dim, output=False, R2=R2)
+    
+    dtype = v_proj.weight.data.dtype 
+    W_v = v_proj.weight.data.to(device="cuda", dtype=torch.float64)
+    W_v = W_v.t()
+    transposed_shape = W_v.shape 
+    W_v = W_v.reshape(-1, head_num, head_dim)
+    W_v = (W_v @ R2.fuse_inv().T)
+    v_proj.weight.data = W_v.reshape(transposed_shape).T.to(device="cpu", dtype=dtype)
+
+    dtype = o_proj.weight.data.dtype 
+    W_o = o_proj.weight.data.to(device="cuda", dtype=torch.float64)
+    init_shape = W_o.shape
+    W_o = W_o.reshape(-1, head_num, head_dim)
+    W_o = (W_o.to(torch.float64) @ R2.to(torch.float64))
+    W_o = W_o.reshape(init_shape)
+    o_proj.weight.data = W_o.to(device="cpu", dtype=dtype)
+
+
+
+
+
+
+
+
+
+
 @torch.inference_mode()
 def rotate_model(model, args):
     R1 = get_orthogonal_matrix(model.config.hidden_size, args.rotate_mode)
@@ -129,7 +229,6 @@ def rotate_model(model, args):
     num_heads = config.num_attention_heads
     model_dim = config.hidden_size
     head_dim = model_dim // num_heads
-
     rotate_embeddings(model, R1)
     rotate_head(model, R1)
     utils.cleanup_memory()
@@ -140,11 +239,44 @@ def rotate_model(model, args):
             R2 = torch.load(R_cpk)[key].cuda().to(torch.float64)
         else:
             R2 = get_orthogonal_matrix(head_dim, args.rotate_mode)
+
         rotate_attention_inputs(layers[idx], R1)
         rotate_attention_output(layers[idx], R1)
         rotate_mlp_input(layers[idx], R1)
         rotate_mlp_output(layers[idx], R1)
         rotate_ov_proj(layers[idx], num_heads, head_dim, R2=R2)
+
+
+
+@torch.inference_mode()
+def rotate_model_affine(model, args):
+    R1 = MonarchMatrix(model.config.hidden_size).to("cuda").to(torch.float64)
+    if args.optimized_rotation_path is not None:
+        R_cpk = args.optimized_rotation_path
+        R1.L = torch.nn.Parameter(torch.load(R_cpk)["R1.L"].to("cuda").to(R1.L.dtype))
+        R1.R = torch.nn.Parameter(torch.load(R_cpk)["R1.R"].to("cuda").to(R1.R.dtype))
+    config = model.config
+    num_heads = config.num_attention_heads
+    model_dim = config.hidden_size
+    head_dim = model_dim // num_heads
+    rotate_embeddings_affine(model, R1)
+    rotate_head_affine(model, R1)
+    utils.cleanup_memory()
+    layers = [layer for layer in model.model.layers]
+    for idx, layer in enumerate(tqdm.tqdm(layers, unit="layer", desc="Rotating")):
+        if args.optimized_rotation_path is not None:
+            key = f"model.layers.{idx}.self_attn.R2"
+            R2 = MonarchMatrix(head_dim).to("cuda").to(torch.float64)
+            R2.L = torch.nn.Parameter(torch.load(R_cpk)[key + ".L"].cuda().to(R2.L.dtype)) 
+            R2.R = torch.nn.Parameter(torch.load(R_cpk)[key + ".R"].cuda().to(R2.R.dtype)) 
+        else:
+            R2 = get_orthogonal_matrix(head_dim, args.rotate_mode)
+
+        rotate_attention_inputs_affine(layers[idx], R1)
+        rotate_attention_output_affine(layers[idx], R1)
+        rotate_mlp_input_affine(layers[idx], R1)
+        rotate_mlp_output_affine(layers[idx], R1)
+        rotate_ov_proj_affine(layers[idx], num_heads, head_dim, R2=R2)
 
 
 class QKRotationWrapper(torch.nn.Module):
