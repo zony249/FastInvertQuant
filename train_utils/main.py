@@ -12,6 +12,7 @@ import transformers
 
 from train_utils import apply_r3_r4, rtn_utils
 from utils import fuse_norm_utils, hadamard_utils, quant_utils, utils
+import torch
 
 
 def prepare_model(args, model):
@@ -19,7 +20,8 @@ def prepare_model(args, model):
     model.eval()
 
     # Rotate the weights
-    fuse_norm_utils.fuse_layer_norms(model)
+    if not args.affine: # if using orthogonal rotations, we can fuse norm with weight
+        fuse_norm_utils.fuse_layer_norms(model)
     apply_r3_r4.rotate_model(model, args)
     utils.cleanup_memory(verbos=True)
 
@@ -46,6 +48,9 @@ def prepare_model(args, model):
             )
 
         for name in qlayers:
+            ## Name the layer for easier debugging ##
+            qlayers[name].name = name
+            ## end name layer ##            
             layer_input_bits = args.a_bits
             layer_groupsize = args.a_groupsize
             layer_a_sym = not (args.a_asym)

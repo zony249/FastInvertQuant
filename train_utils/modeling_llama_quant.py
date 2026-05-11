@@ -344,9 +344,10 @@ class LlamaMLP(nn.Module):
         #     down_proj = sum(down_proj)
         # else:
         down_proj = self.down_proj(
-            self.act_fn(self.gate_proj(x, R1)) * self.up_proj(x, R1),
+            self.act_fn(self.gate_proj(x, R1, affine=self.config.affine)) * self.up_proj(x, R1, affine=self.config.affine),
             R1,
-            transpose=True,
+            transpose=True, 
+            affine=self.config.affine
         )
 
         return down_proj
@@ -457,9 +458,9 @@ class LlamaAttention(nn.Module):
         #     value_states = torch.cat(value_states, dim=-1)
 
         # else:
-        query_states = self.q_proj(hidden_states, R1)
-        key_states = self.k_proj(hidden_states, R1)
-        value_states = self.v_proj(hidden_states, R1, R2=self.R2.weight)
+        query_states = self.q_proj(hidden_states, R1, affine=self.config.affine)
+        key_states = self.k_proj(hidden_states, R1, affine=self.config.affine)
+        value_states = self.v_proj(hidden_states, R1, R2=self.R2.weight, affine=self.config.affine)
 
         query_states = query_states.view(
             bsz, q_len, self.num_heads, self.head_dim
@@ -535,7 +536,7 @@ class LlamaAttention(nn.Module):
         #         ]
         #     )
         # else:
-        attn_output = self.o_proj(attn_output, R1, R2=self.R2.weight, transpose=True)
+        attn_output = self.o_proj(attn_output, R1, R2=self.R2.weight, transpose=True, affine=self.config.affine)
 
         if not output_attentions:
             attn_weights = None
@@ -582,9 +583,9 @@ class LlamaFlashAttention2(LlamaAttention):
 
         bsz, q_len, _ = hidden_states.size()
 
-        query_states = self.q_proj(hidden_states, R1)
-        key_states = self.k_proj(hidden_states, R1)
-        value_states = self.v_proj(hidden_states, R1, R2=self.R2.weight)
+        query_states = self.q_proj(hidden_states, R1, affine=self.config.affine)
+        key_states = self.k_proj(hidden_states, R1, affine=self.config.affine)
+        value_states = self.v_proj(hidden_states, R1, R2=self.R2.weight, affine=self.config.affine)
 
         # Flash attention requires the input to have the shape
         # batch_size x seq_length x head_dim x hidden_dim
@@ -668,7 +669,7 @@ class LlamaFlashAttention2(LlamaAttention):
         )
 
         attn_output = attn_output.reshape(bsz, q_len, -1).contiguous()
-        attn_output = self.o_proj(attn_output, R1, R2=self.R2.weight, transpose=True)
+        attn_output = self.o_proj(attn_output, R1, R2=self.R2.weight, transpose=True, affine=self.config.affine)
 
         if not output_attentions:
             attn_weights = None
@@ -718,9 +719,9 @@ class LlamaSdpaAttention(LlamaAttention):
 
         bsz, q_len, _ = hidden_states.size()
 
-        query_states = self.q_proj(hidden_states, R1)
-        key_states = self.k_proj(hidden_states, R1)
-        value_states = self.v_proj(hidden_states, R1, R2=self.R2.weight)
+        query_states = self.q_proj(hidden_states, R1, affine=self.config.affine)
+        key_states = self.k_proj(hidden_states, R1, affine=self.config.affine)
+        value_states = self.v_proj(hidden_states, R1, R2=self.R2.weight, affine=self.config.affine)
 
         query_states = query_states.view(
             bsz, q_len, self.num_heads, self.head_dim
@@ -783,7 +784,7 @@ class LlamaSdpaAttention(LlamaAttention):
         attn_output = attn_output.transpose(1, 2).contiguous()
         attn_output = attn_output.view(bsz, q_len, -1)
 
-        attn_output = self.o_proj(attn_output, R1, R2=self.R2.weight, transpose=True)
+        attn_output = self.o_proj(attn_output, R1, R2=self.R2.weight, transpose=True, affine=self.config.affine)
 
         return attn_output, None, past_key_value
 
@@ -798,6 +799,7 @@ LLAMA_ATTENTION_CLASSES = {
 class LlamaDecoderLayer(nn.Module):
     def __init__(self, config: LlamaConfig, layer_idx: int):
         super().__init__()
+        self.config = config
         self.hidden_size = config.hidden_size
 
         self.self_attn = LLAMA_ATTENTION_CLASSES[config._attn_implementation](
@@ -851,7 +853,15 @@ class LlamaDecoderLayer(nn.Module):
         """
         residual = hidden_states
 
+        # if self.config.affine: 
+        #     dtype = hidden_states.dtype
+        #     hidden_states = hidden_states.to(torch.float64) @ R1.to(torch.float64) 
+        #     hidden_states = self.input_layernorm(hidden_states)
+        #     hidden_states = hidden_states.to(torch.float64) @ R1.to(torch.float64).inv() 
+        #     hidden_states = hidden_states.to(dtype)
+        # else: 
         hidden_states = self.input_layernorm(hidden_states)
+
 
         # Self Attention
         hidden_states, self_attn_weights, present_key_value = self.self_attn(
@@ -870,7 +880,18 @@ class LlamaDecoderLayer(nn.Module):
 
         # Fully Connected
         residual = hidden_states
+
+        # if self.config.affine:
+        #     dtype = hidden_states.dtype
+        #     hidden_states = hidden_states.to(torch.float64) @ R1.to(torch.float64) 
+        #     hidden_states = self.post_attention_layernorm(hidden_states)
+        #     hidden_states = hidden_states.to(torch.float64) @ R1.to(torch.float64).inv() 
+        #     hidden_states = hidden_states.to(dtype)
+        # else: 
         hidden_states = self.post_attention_layernorm(hidden_states)
+
+
+        # hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = self.mlp(hidden_states, R1=R1)
         hidden_states = residual + hidden_states
 
@@ -1087,11 +1108,21 @@ class LlamaModel(LlamaPreTrainedModel):
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+
+        if not hasattr(self.config, "affine"): 
+            self.config.affine = False 
+
+
         if R1 is not None:
-            dtype = inputs_embeds.dtype
-            inputs_embeds = (inputs_embeds.to(torch.float64) @ R1.to(torch.float64)).to(
-                dtype
-            )
+            if self.config.affine: 
+                dtype = inputs_embeds.dtype 
+                inputs_embeds = (inputs_embeds.to(torch.float64) @ R1.to(torch.float64).inv().T).to(dtype) 
+            else: 
+                dtype = inputs_embeds.dtype
+                inputs_embeds = (inputs_embeds.to(torch.float64) @ R1.to(torch.float64)).to(
+                    dtype
+                )
+        
 
         return_legacy_cache = False
         if (
@@ -1171,6 +1202,12 @@ class LlamaModel(LlamaPreTrainedModel):
             if output_attentions:
                 all_self_attns += (layer_outputs[1],)
 
+        # if self.config.affine: 
+        #     dtype = hidden_states.dtype 
+        #     hidden_states = (hidden_states.to(torch.float64) @ R1.to(torch.float64))
+        #     hidden_states = self.norm(hidden_states)
+        #     hidden_states = (hidden_states.to(torch.float64) @ R1.to(torch.float64).inv()).to(dtype)
+        # else: 
         hidden_states = self.norm(hidden_states)
 
         # add hidden states from the last decoder layer
@@ -1273,6 +1310,10 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
     _tied_weights_keys = ["lm_head.weight"]
 
     def __init__(self, config):
+
+        if not hasattr(config, "affine"):
+            config.affine = False
+            
         super().__init__(config)
         self.model = LlamaModel(config)
         self.vocab_size = config.vocab_size
@@ -1362,6 +1403,8 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
             return_dict if return_dict is not None else self.config.use_return_dict
         )
 
+
+
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
         outputs = self.model(
             input_ids=input_ids,
@@ -1379,10 +1422,16 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
 
         hidden_states = outputs[0]
         if self.R1 is not None:
-            dtype = hidden_states.dtype
-            hidden_states = (
-                hidden_states.to(torch.float64) @ self.R1.weight.T.to(torch.float64)
-            ).to(dtype)
+            if self.config.affine: 
+                dtype = hidden_states.dtype
+                hidden_states = (
+                    hidden_states.to(torch.float64) @ self.R1.weight.fuse().T.to(torch.float64)
+                ).to(dtype)
+            else: 
+                dtype = hidden_states.dtype
+                hidden_states = (
+                    hidden_states.to(torch.float64) @ self.R1.weight.T.to(torch.float64)
+                ).to(dtype)
 
         if self.config.pretraining_tp > 1:
             lm_head_slices = self.lm_head.weight.split(

@@ -17,34 +17,60 @@ class QuantizeLinear(nn.Linear):
         R1=None,
         R2=None,
         transpose=False,
+        affine=False, 
     ) -> Tensor:
         # quantize weight
         if R1 is not None:
             dtype = self.weight.dtype
-            if not transpose:
-                weight = (self.weight.to(torch.float64) @ R1.to(torch.float64)).to(
-                    dtype
-                )
-            else:
-                weight = (R1.T.to(torch.float64) @ self.weight.to(torch.float64)).to(
-                    dtype
-                )
+            if not transpose: # Q, K, V, up_proj, gate
+                if affine: 
+                    # weight = (R1 @ self.weight.T.to(torch.float64)).T.to(dtype)
+                    weight = (self.weight.to(torch.float64) @ R1).to(dtype)
+                else: 
+                    weight = (self.weight.to(torch.float64) @ R1.to(torch.float64)).to(
+                        dtype
+                    )
+            else: # O, down_proj
+                if affine: 
+                    # weight = (self.weight.T.to(torch.float64) @ R1.to(torch.float64).inv()).T.to(dtype)
+                    weight = (R1.to(torch.float64).inv() @ self.weight.to(torch.float64)).to(dtype)
+                else: 
+                    weight = (R1.T.to(torch.float64) @ self.weight.to(torch.float64)).to(
+                        dtype
+                    )
+
             if R2 is not None:
                 # Each head dim = 128 for Llama model
                 had_dim = R2.shape[0]
                 dtype = weight.dtype
-                if transpose:
-                    W_ = weight
-                    init_shape = W_.shape
-                    temp = W_.reshape(-1, init_shape[-1] // had_dim, had_dim)
-                    temp = temp.to(torch.float64) @ R2.to(torch.float64)
-                    weight = temp.reshape(init_shape)
-                else:
-                    W_ = weight.t()
-                    transposed_shape = W_.shape
-                    temp = W_.reshape(-1, transposed_shape[-1] // had_dim, had_dim)
-                    temp = temp.to(torch.float64) @ R2.to(torch.float64)
-                    weight = temp.reshape(transposed_shape).t()
+                if transpose: # O
+                    if affine: 
+                        W_ = weight # R1^-1 @ W 
+                        init_shape = W_.shape
+                        temp = W_.reshape(-1, init_shape[-1] // had_dim, had_dim)
+                        # temp = temp.to(torch.float64) @ R2.to(torch.float64)
+                        temp = (temp.to(torch.float64) @ R2.to(torch.float64))
+                        weight = temp.reshape(init_shape)
+                    else: 
+                        W_ = weight 
+                        init_shape = W_.shape
+                        temp = W_.reshape(-1, init_shape[-1] // had_dim, had_dim)
+                        temp = temp.to(torch.float64) @ R2.to(torch.float64)
+                        weight = temp.reshape(init_shape)
+                else: # V
+                
+                    if affine: 
+                        W_ = weight.t() # weight is W @ R1
+                        transposed_shape = W_.shape
+                        temp = W_.reshape(-1, transposed_shape[-1] // had_dim, had_dim)
+                        temp = temp.to(torch.float64) @ R2.to(torch.float64).fuse_inv().T
+                        weight = temp.reshape(transposed_shape).t()
+                    else:
+                        W_ = weight.t()
+                        transposed_shape = W_.shape
+                        temp = W_.reshape(-1, transposed_shape[-1] // had_dim, had_dim)
+                        temp = temp.to(torch.float64) @ R2.to(torch.float64)
+                        weight = temp.reshape(transposed_shape).t()
             weight = weight.to(dtype)
         else:
             weight = self.weight
