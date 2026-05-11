@@ -245,6 +245,10 @@ def parser_gen():
         "--gradient_accumulation_steps", type=int, default=1, help="Number of gradient iterations to accumulate before taking an optimization step."
     )
 
+    parser.add_argument( 
+        "--affine", action="store_true", help="Uses affine transformation instead of rotation for R1 and R2"
+    )
+
     args, unknown = parser.parse_known_args()
 
     # assert (
