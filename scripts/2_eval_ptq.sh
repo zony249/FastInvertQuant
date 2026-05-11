@@ -1,3 +1,15 @@
+#!/bin/bash
+
+#SBATCH --account=aip-lilimou 
+#SBATCH --nodes=1 
+#SBATCH --cpus-per-task=1 
+#SBATCH --gpus-per-node=1 
+#SBATCH --mem=100G 
+#SBATCH --time=0-5:00
+#SBATCH --job-name=llama-3-8b-monarch-eval
+#SBATCH --output=logs/%j-%n-%x
+
+
 # coding=utf-8
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
@@ -27,5 +39,6 @@ torchrun --nnodes=1 --nproc_per_node=1 ptq.py \
 --k_groupsize 128 \
 --v_groupsize 128 \
 --rotate \
---optimized_rotation_path /home/zonglin1/projects/aip-lilimou/zonglin1/FastInvertQuant/8B_W16A4KV4_lr_1.5_seed_0/R.bin \
+--optimized_rotation_path /home/zonglin1/scratch/runs/monarch-llama-3-8b-rotations/R.bin \
+--affine
 
